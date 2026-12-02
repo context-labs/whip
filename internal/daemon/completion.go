@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/context-labs/whip/internal/agentdef"
 	"github.com/context-labs/whip/internal/protocol"
@@ -21,6 +23,20 @@ type (
 	CompletionParams = protocol.CompletionParams
 	CompletionResult = protocol.CompletionResult
 )
+
+type completionWalkLimits struct {
+	maxScanned int
+	maxFiles   int
+	maxBytes   int
+	timeout    time.Duration
+}
+
+var defaultCompletionWalkLimits = completionWalkLimits{
+	maxScanned: 50000,
+	maxFiles:   20000,
+	maxBytes:   4 << 20,
+	timeout:    2 * time.Second,
+}
 
 var completionIndex struct {
 	sync.Mutex
@@ -69,32 +85,41 @@ func completeAt(ctx context.Context, root string, p CompletionParams) (Completio
 	case "skill":
 		return completePromptSkills(ctx, agentdef.Coding().PromptOptions(rlm.PromptOptions{WorkingDirectory: root}), p.Prefix, p.Limit)
 	case "mention":
-		if p.Prefix == "" || strings.ContainsAny(p.Prefix, "/\\") || strings.HasPrefix(p.Prefix, ".") || strings.HasPrefix(p.Prefix, "~") {
+		if mentionUsesDirectPath(p.Prefix) {
 			return completePaths(ctx, root, p, true)
+		}
+		if strings.HasSuffix(p.Prefix, "/") || strings.HasSuffix(p.Prefix, `\`) {
+			direct, err := completePaths(ctx, root, p, true)
+			if err != nil || len(direct.Candidates) > 0 {
+				return direct, err
+			}
 		}
 		files, truncated, err := completionFileList(ctx, root)
 		if err != nil {
 			return result, err
 		}
 		result.Truncated = truncated
+		query := strings.ToLower(strings.ReplaceAll(p.Prefix, `\`, "/"))
 		type match struct {
 			path string
 			rank int
 		}
-		matches := []match{}
+		var matches []match
 		for _, path := range files {
-			if rank := completionRank(path, strings.ToLower(p.Prefix)); rank >= 0 {
+			if rank := completionRank(path, query); rank >= 0 {
 				matches = append(matches, match{path: path, rank: rank})
 			}
 		}
 		slices.SortFunc(matches, func(a, b match) int {
-			if a.rank != b.rank {
-				return a.rank - b.rank
-			}
-			return strings.Compare(a.path, b.path)
+			return cmp.Or(
+				cmp.Compare(a.rank, b.rank),
+				cmp.Compare(strings.Count(a.path, "/"), strings.Count(b.path, "/")),
+				cmp.Compare(len(a.path), len(b.path)),
+				strings.Compare(a.path, b.path),
+			)
 		})
-		for _, match := range matches {
-			add("@"+match.path, "")
+		for _, m := range matches {
+			add("@"+m.path, "")
 		}
 	case "path":
 		return completePaths(ctx, root, p, false)
@@ -150,8 +175,9 @@ func completePaths(ctx context.Context, root string, p CompletionParams, mention
 		result.Truncated = true
 	}
 	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	lowerBase := strings.ToLower(base)
 	for _, entry := range entries {
-		if matched, _ := filepath.Match(base+"*", entry.Name()); !matched {
+		if lowerBase != "" && !strings.HasPrefix(strings.ToLower(entry.Name()), lowerBase) {
 			continue
 		}
 		if len(result.Candidates) == p.Limit {
@@ -184,10 +210,29 @@ func completePaths(ctx context.Context, root string, p CompletionParams, mention
 	return result, nil
 }
 
+// mentionUsesDirectPath reports whether an @ mention prefix asks for explicit
+// filesystem browsing (empty, absolute, home-relative, or explicit ./ or ../)
+// rather than workspace-wide fuzzy search.
+func mentionUsesDirectPath(prefix string) bool {
+	if prefix == "" || filepath.IsAbs(prefix) {
+		return true
+	}
+	if strings.HasPrefix(prefix, "/") || strings.HasPrefix(prefix, `\`) {
+		return true
+	}
+	if prefix == "~" || strings.HasPrefix(prefix, "~/") {
+		return true
+	}
+	return prefix == "." || prefix == ".." ||
+		strings.HasPrefix(prefix, "./") || strings.HasPrefix(prefix, "../") ||
+		strings.HasPrefix(prefix, `.\`) || strings.HasPrefix(prefix, `..\`)
+}
+
 func completionFileList(ctx context.Context, root string) ([]string, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
+	root = filepath.Clean(root)
 	completionIndex.Lock()
 	if completionIndex.root == root && time.Since(completionIndex.built) < 2*time.Second {
 		files, truncated := slices.Clone(completionIndex.files), completionIndex.truncated
@@ -195,21 +240,38 @@ func completionFileList(ctx context.Context, root string) ([]string, bool, error
 		return files, truncated, nil
 	}
 	completionIndex.Unlock()
+	files, truncated, err := completionFileListWithLimits(ctx, root, defaultCompletionWalkLimits)
+	if err != nil {
+		return nil, false, err
+	}
+	completionIndex.Lock()
+	completionIndex.root, completionIndex.files, completionIndex.truncated, completionIndex.built = root, files, truncated, time.Now()
+	completionIndex.Unlock()
+	return slices.Clone(files), truncated, nil
+}
+
+// completionFileListWithLimits walks root breadth-first with deterministic
+// sibling ordering so shallower workspace files are indexed before deep
+// subtrees can exhaust scan, file, byte, or time budgets.
+func completionFileListWithLimits(ctx context.Context, root string, limits completionWalkLimits) ([]string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	files := []string{}
-	stack := []string{root}
-	scanned, bytes := 0, 0
+	queue := []string{root}
+	scanned, totalBytes := 0, 0
 	truncated := false
-	deadline := time.Now().Add(2 * time.Second)
-	for len(stack) > 0 && !truncated {
+	deadline := time.Now().Add(limits.timeout)
+	for head := 0; head < len(queue) && !truncated; head++ {
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
 		}
-		directory := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
+		directory := queue[head]
 		file, err := os.Open(directory) //nolint:gosec // G304: completion intentionally lists user-selected directories without reading file contents
 		if err != nil {
 			continue
 		}
+		var subdirs []string
 		for !truncated {
 			if err := ctx.Err(); err != nil {
 				_ = file.Close()
@@ -218,18 +280,20 @@ func completionFileList(ctx context.Context, root string) ([]string, bool, error
 			entries, readErr := file.ReadDir(128)
 			for _, entry := range entries {
 				scanned++
-				if scanned > 50000 || len(files) >= 20000 || bytes > 4<<20 || time.Now().After(deadline) {
+				if scanned > limits.maxScanned || len(files) >= limits.maxFiles || totalBytes > limits.maxBytes || time.Now().After(deadline) {
 					truncated = true
 					break
 				}
-				path := filepath.Join(directory, entry.Name())
+				name := entry.Name()
+				path := filepath.Join(directory, name)
 				if entry.IsDir() {
-					if !strings.HasPrefix(entry.Name(), ".") && entry.Name() != "vendor" && entry.Name() != "node_modules" {
-						stack = append(stack, path)
+					if !strings.HasPrefix(name, ".") && name != "vendor" && name != "node_modules" {
+						subdirs = append(subdirs, path)
 					}
 				} else if relative, err := filepath.Rel(root, path); err == nil {
-					files = append(files, filepath.ToSlash(relative))
-					bytes += len(relative)
+					slash := filepath.ToSlash(relative)
+					files = append(files, slash)
+					totalBytes += len(slash)
 				}
 			}
 			if readErr != nil {
@@ -237,38 +301,51 @@ func completionFileList(ctx context.Context, root string) ([]string, bool, error
 			}
 		}
 		_ = file.Close()
+		slices.Sort(subdirs)
+		queue = append(queue, subdirs...)
 	}
 	slices.Sort(files)
-	completionIndex.Lock()
-	completionIndex.root, completionIndex.files, completionIndex.truncated, completionIndex.built = root, files, truncated, time.Now()
-	completionIndex.Unlock()
 	return files, truncated, nil
 }
 
 func completionRank(path, query string) int {
-	path = strings.ToLower(path)
-	base := path[strings.LastIndexByte(path, '/')+1:]
-	if strings.Contains(base, query) {
+	lp := strings.ToLower(path)
+	base := lp[strings.LastIndexByte(lp, '/')+1:]
+	if lp == query || base == query {
 		return 0
 	}
-	if strings.Contains(path, query) {
+	segmentSuffix := "/" + query
+	if strings.HasSuffix(lp, segmentSuffix) {
 		return 1
 	}
-	subsequence := func(value string) bool {
-		for _, r := range query {
-			index := strings.IndexRune(value, r)
-			if index < 0 {
-				return false
-			}
-			value = value[index+len(string(r)):]
-		}
-		return true
-	}
-	if subsequence(base) {
+	if strings.HasPrefix(base, query) {
 		return 2
 	}
-	if subsequence(path) {
+	if strings.Contains(base, query) {
 		return 3
 	}
+	if strings.HasPrefix(lp, query) || strings.Contains(lp, segmentSuffix) {
+		return 4
+	}
+	if strings.Contains(lp, query) {
+		return 5
+	}
+	if completionSubsequence(base, query) {
+		return 6
+	}
+	if completionSubsequence(lp, query) {
+		return 7
+	}
 	return -1
+}
+
+func completionSubsequence(value, query string) bool {
+	for _, r := range query {
+		index := strings.IndexRune(value, r)
+		if index < 0 {
+			return false
+		}
+		value = value[index+utf8.RuneLen(r):]
+	}
+	return true
 }
