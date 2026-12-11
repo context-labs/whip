@@ -355,3 +355,133 @@ func TestCompactionFallbackRejectsSyntheticSSEHTTPStatus(t *testing.T) {
 		t.Fatalf("custom=%d conversation=%d err=%v", custom, conversation, err)
 	}
 }
+
+func TestCompactionRejectsEmptySummaryAndPreservesHistory(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "empty", body: `{"choices":[{"message":{"content":""}}]}`},
+		{name: "null", body: `{"choices":[{"message":{"content":null}}]}`},
+		{name: "whitespace", body: `{"choices":[{"message":{"content":"   \n\t  "}}]}`},
+		{name: "reasoning-only-length", body: `{"choices":[{"message":{"content":"","reasoning_content":"thinking"},"finish_reason":"length"}]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var returnReal atomic.Bool
+			a := compactionRouteAgent(t, func(w http.ResponseWriter, _ *http.Request) {
+				if returnReal.Load() {
+					fmt.Fprint(w, `{"choices":[{"message":{"content":"recovered summary"}}]}`)
+					return
+				}
+				fmt.Fprint(w, tc.body)
+			})
+			a.CompactClient, a.CompactModel = nil, ""
+			a.ContextLimit = 4000
+			a.lastPrompt = 3900
+			before := a.MessagesSnapshot()
+
+			var callbacks int
+			ev := Events{
+				OnCompact:    func(_, _ int) { callbacks++ },
+				OnCompacted:  func(_ string, _ int, _ CompactInfo) { callbacks++ },
+				OnCompaction: func(_ string, _ int, _ []llm.Message, _ CompactInfo) { callbacks++ },
+			}
+			if err := a.ManualCompact(t.Context(), ev); err == nil || !strings.Contains(err.Error(), "empty summary") {
+				t.Fatalf("ManualCompact err = %v, want empty summary error", err)
+			}
+			if _, _, _, err := a.CompactNow(t.Context()); err == nil || !strings.Contains(err.Error(), "empty summary") {
+				t.Fatalf("CompactNow err = %v, want empty summary error", err)
+			}
+			if err := a.maybeCompact(t.Context(), ev); err == nil || !strings.Contains(err.Error(), "empty summary") {
+				t.Fatalf("maybeCompact err = %v, want empty summary error", err)
+			}
+			if callbacks != 0 {
+				t.Fatalf("empty summary fired %d callbacks, want 0", callbacks)
+			}
+			if !reflect.DeepEqual(before, a.MessagesSnapshot()) {
+				t.Fatal("empty summary mutated conversation history")
+			}
+			if a.lastPrompt != 3900 || a.compactStalled {
+				t.Fatalf("empty summary altered compaction state: lastPrompt=%d stalled=%t", a.lastPrompt, a.compactStalled)
+			}
+
+			returnReal.Store(true)
+			var gotSummary string
+			ev.OnCompacted = func(summary string, _ int, _ CompactInfo) { gotSummary = summary }
+			if err := a.maybeCompact(t.Context(), ev); err != nil {
+				t.Fatalf("subsequent maybeCompact failed: %v", err)
+			}
+			if gotSummary != "recovered summary" {
+				t.Fatalf("subsequent summary = %q, want %q", gotSummary, "recovered summary")
+			}
+		})
+	}
+}
+
+func TestCompactionEmptySummaryReactiveOverflowAndAccountingError(t *testing.T) {
+	t.Run("reactive-overflow", func(t *testing.T) {
+		var calls atomic.Int32
+		a := compactionRouteAgent(t, func(w http.ResponseWriter, r *http.Request) {
+			var req llm.Request
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+				return
+			}
+			calls.Add(1)
+			if req.Stream {
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, `{"error":{"message":"maximum context length exceeded"}}`)
+				return
+			}
+			fmt.Fprint(w, `{"choices":[{"message":{"content":""}}]}`)
+		})
+		a.CompactClient, a.CompactModel = nil, ""
+		a.ContextLimit = 0 // rely on reactive overflow path
+
+		var callbacks int
+		_, err := a.Turn(t.Context(), "next", Events{
+			OnCompact:    func(_, _ int) { callbacks++ },
+			OnCompacted:  func(_ string, _ int, _ CompactInfo) { callbacks++ },
+			OnCompaction: func(_ string, _ int, _ []llm.Message, _ CompactInfo) { callbacks++ },
+		})
+		if err == nil || !strings.Contains(err.Error(), "empty summary") {
+			t.Fatalf("reactive Turn err = %v, want empty summary error", err)
+		}
+		if callbacks != 0 || calls.Load() != 2 {
+			t.Fatalf("callbacks=%d calls=%d", callbacks, calls.Load())
+		}
+		for _, m := range a.MessagesSnapshot() {
+			if m.Role == "system" && strings.HasPrefix(m.Content, summaryPrefix) {
+				t.Fatalf("empty summary was written into history: %+v", m)
+			}
+		}
+	})
+
+	t.Run("completed-accounting-error", func(t *testing.T) {
+		a := compactionRouteAgent(t, func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"  "}}]}`)
+		})
+		a.CompactClient, a.CompactModel = nil, ""
+		a.SetModelCallBudget(attemptBudgetFunc(func(_ context.Context, attempt llm.ModelAttempt) (llm.ModelPermit, error) {
+			return llm.ModelPermit{
+				MaxTokens: attempt.MaxTokens,
+				Timeout:   attempt.Timeout,
+				Settle:    func(llm.ModelAttemptResult) error { return errors.New("accounting unavailable") },
+			}, nil
+		}))
+		before := a.MessagesSnapshot()
+		var callbacks int
+		err := a.ManualCompact(t.Context(), Events{
+			OnCompact:    func(_, _ int) { callbacks++ },
+			OnCompacted:  func(_ string, _ int, _ CompactInfo) { callbacks++ },
+			OnCompaction: func(_ string, _ int, _ []llm.Message, _ CompactInfo) { callbacks++ },
+		})
+		if !llm.IsCompletedAccountingError(err) {
+			t.Fatalf("err = %v, want completed accounting error", err)
+		}
+		if callbacks != 0 || !reflect.DeepEqual(before, a.MessagesSnapshot()) {
+			t.Fatalf("empty summary with accounting error mutated history or fired %d callbacks", callbacks)
+		}
+	})
+}
