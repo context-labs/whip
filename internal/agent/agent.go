@@ -553,7 +553,7 @@ func (a *Agent) turn(ctx context.Context, input string, parts []llm.ContentPart,
 				before := append([]llm.Message(nil), a.Messages...)
 				took := len(before)
 				sum, cutoff, info, cerr := a.compactWithStart(ctx, ev.OnCompactStart, ev.OnCompactFallback)
-				if cerr != nil && !llm.IsCompletedAccountingError(cerr) {
+				if cerr != nil && (!llm.IsCompletedAccountingError(cerr) || sum == "") {
 					if errors.Is(cerr, errNoHistory) {
 						// The provider rejected the request and nothing is
 						// left to fold: the floor alone overflows the window.
@@ -870,7 +870,7 @@ func (a *Agent) maybeCompact(ctx context.Context, ev Events) error {
 	before := append([]llm.Message(nil), a.Messages...)
 	took := len(before)
 	sum, cutoff, info, err := a.compactWithStart(ctx, ev.OnCompactStart, ev.OnCompactFallback)
-	if err != nil && !llm.IsCompletedAccountingError(err) {
+	if err != nil && (!llm.IsCompletedAccountingError(err) || sum == "") {
 		if errors.Is(err, errNoHistory) {
 			// No summary call was made. Later rounds may add foldable
 			// history, so keep checking until a real fold stalls.
@@ -1050,6 +1050,12 @@ func (a *Agent) compactWithStart(ctx context.Context, onStart func(took, estToke
 		return "", 0, info, fmt.Errorf("compaction summary failed: %w", cerr)
 	}
 	summary = strings.TrimSpace(sum)
+	if summary == "" {
+		if cerr != nil {
+			return "", 0, info, cerr
+		}
+		return "", 0, info, errors.New("compaction summary failed: model returned an empty summary")
+	}
 	kept := append([]llm.Message(nil), tail...)
 	a.msgsMu.Lock()
 	a.Messages = append(append(append([]llm.Message{}, sysPrompt,
@@ -1205,7 +1211,7 @@ func truncateField(s string, n int) string {
 func (a *Agent) ManualCompact(ctx context.Context, ev Events) error {
 	before := append([]llm.Message(nil), a.Messages...)
 	sum, cutoff, info, err := a.compactWithStart(ctx, ev.OnCompactStart, ev.OnCompactFallback)
-	if err != nil && !llm.IsCompletedAccountingError(err) {
+	if err != nil && (!llm.IsCompletedAccountingError(err) || sum == "") {
 		return err
 	}
 	a.compactStalled = false

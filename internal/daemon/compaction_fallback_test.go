@@ -166,3 +166,62 @@ func TestRecursiveCompactionAutoUsesChildRouteAndCustomIsInherited(t *testing.T)
 		})
 	}
 }
+
+func TestCompactionEmptySummaryLeavesSessionRecoverable(t *testing.T) {
+	for _, automatic := range []bool{true, false} {
+		t.Run(fmt.Sprintf("automatic=%t", automatic), func(t *testing.T) {
+			var summaryCalls atomic.Int32
+			store, root, _ := modelAccountingRuntime(t, func(w http.ResponseWriter, r *http.Request) {
+				request, ok := modelAccountingRequest(t, w, r)
+				if !ok {
+					return
+				}
+				if !request.Stream {
+					if summaryCalls.Add(1) == 1 {
+						modelAccountingReply(w, request, "", modelAccountingUsage())
+						return
+					}
+					modelAccountingReply(w, request, "recovered summary", modelAccountingUsage())
+					return
+				}
+				modelAccountingReply(w, request, "continued ok", modelAccountingUsage())
+			}, compactionFallbackHistory(), func(a *agent.Agent) {
+				a.ContextLimit = 4000
+			})
+
+			if automatic {
+				receipt, err := root.Submit(t.Context(), "first turn")
+				if err != nil {
+					t.Fatal(err)
+				}
+				done := waitReceipt(t, receipt)
+				if done.Err == nil || !strings.Contains(done.Err.Error(), "empty summary") {
+					t.Fatalf("first turn err = %v, want empty summary failure", done.Err)
+				}
+			} else {
+				result := clientCommand(t, root, "tui", "compact-empty", "history.compact", protocol.EmptyParams{})
+				if result.Status != "failed" || !strings.Contains(result.Error, "empty summary") {
+					t.Fatalf("manual compact result = %+v, want empty summary failure", result)
+				}
+			}
+			if got := store.Compactions(root.ID()); len(got) != 0 {
+				t.Fatalf("persisted compactions after empty summary = %d, want 0", len(got))
+			}
+
+			// A later turn must not fail with "turn compaction requires a summary";
+			// compaction retries cleanly and the session continues.
+			receipt, err := root.Submit(t.Context(), "second turn")
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := waitReceipt(t, receipt)
+			if done.Err != nil || done.Output != "continued ok" {
+				t.Fatalf("second turn output=%q err=%v", done.Output, done.Err)
+			}
+			compactions := store.Compactions(root.ID())
+			if len(compactions) != 1 || compactions[0].Summary != "recovered summary" {
+				t.Fatalf("persisted compactions = %+v, want 1 recovered summary", compactions)
+			}
+		})
+	}
+}

@@ -303,7 +303,7 @@ func (r *AgentSession) CompactNow(ctx context.Context) (clientCompaction, error)
 	if info.Fallback != "" && r.emit != nil {
 		r.emit("stream.notice", StreamEvent{Text: info.Fallback})
 	}
-	if err == nil || llm.IsCompletedAccountingError(err) {
+	if summary != "" && (err == nil || llm.IsCompletedAccountingError(err)) {
 		r.mu.Lock()
 		callID := r.turn.LastModelCallID
 		r.mu.Unlock()
@@ -819,7 +819,7 @@ func (s *Session) completeClientCommand(completion *clientCommandCompletion) (Co
 		}
 		return CommandResult{}, nil
 	}
-	if completion.compact != nil && (completion.err == nil || llm.IsCompletedAccountingError(completion.err)) {
+	if completion.compact != nil && completion.compact.summary != "" && (completion.err == nil || llm.IsCompletedAccountingError(completion.err)) {
 		compaction := completion.compact
 		var rawCutoff int
 		var err error
