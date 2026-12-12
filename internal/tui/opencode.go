@@ -527,12 +527,23 @@ func (m *model) ocModelDialogRows() []string {
 		if it.fromCatalog {
 			mark = "(new)"
 		}
+		if it.recent {
+			if mark != "" {
+				mark = it.provider + " " + mark
+			} else {
+				mark = it.provider
+			}
+		}
 		cur := "  "
 		if it.model == m.modelName && it.provider == m.provName {
 			cur = "● " // the current-model gutter
 		}
-		if n := len(groups); n == 0 || groups[n-1].Title != it.provider {
-			groups = append(groups, ui.ListGroup{Title: it.provider})
+		groupTitle := it.provider
+		if it.recent {
+			groupTitle = "Recent"
+		}
+		if n := len(groups); n == 0 || groups[n-1].Title != groupTitle {
+			groups = append(groups, ui.ListGroup{Title: groupTitle})
 		}
 		groups[len(groups)-1].Items = append(groups[len(groups)-1].Items, ui.ListItem{Left: cur + it.model, Right: mark})
 	}

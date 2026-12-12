@@ -808,7 +808,11 @@ func (m *model) applyClientLifecycle(kind string, payload []byte) (bool, bubblet
 			m.sessTitle = event.Title
 		}
 		if event.Model != "" || event.Provider != "" {
+			prevModel, prevProvider := m.modelName, m.provName
 			m.applyClientRoute(event.Model, event.Provider)
+			if kind == "session.model.updated" {
+				m.recordRecentModelSwitch(prevModel, prevProvider, m.modelName, m.provName)
+			}
 		}
 		if event.EffortChanged {
 			m.applyStoredEffort(event.Effort)
