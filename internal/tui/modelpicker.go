@@ -21,6 +21,8 @@ type modelItem struct {
 	// rather than configured in ~/.whipcode/config.json — rendered dim with a
 	// (new) marker.
 	fromCatalog bool
+	// recent marks routes promoted into the top "Recent" group in the model picker.
+	recent bool
 }
 
 // modelFilter is the shared type-to-filter for every model-selecting surface
@@ -285,11 +287,71 @@ func staleCatalogs(cfg *config.Config, cats map[string]config.Catalog) []string 
 	return out
 }
 
+// withRecentModels promotes matching recently used routes to the top of items
+// (marked recent=true) in MRU order and removes their duplicate entries from
+// the provider groups below. Unmatched or stale recent routes are skipped.
+func withRecentModels(items []modelItem, recent []config.RecentModel) []modelItem {
+	if len(items) == 0 || len(recent) == 0 {
+		return items
+	}
+	type routeKey struct{ model, provider string }
+	index := make(map[routeKey]int, len(items))
+	for i, it := range items {
+		key := routeKey{model: it.model, provider: it.provider}
+		if _, exists := index[key]; !exists {
+			index[key] = i
+		}
+	}
+	used := make([]bool, len(items))
+	promoted := make([]modelItem, 0, min(len(recent), len(items)))
+	for _, r := range recent {
+		key := routeKey{model: r.Model, provider: r.Provider}
+		i, ok := index[key]
+		if !ok || used[i] {
+			continue
+		}
+		used[i] = true
+		it := items[i]
+		it.recent = true
+		promoted = append(promoted, it)
+	}
+	if len(promoted) == 0 {
+		return items
+	}
+	out := make([]modelItem, 0, len(items))
+	out = append(out, promoted...)
+	for i, it := range items {
+		if !used[i] {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func (m *model) recordRecentModelSwitch(prevModel, prevProvider, nextModel, nextProvider string) {
+	if m.cfg == nil {
+		return
+	}
+	changed := false
+	if prevModel != "" && prevProvider != "" && (prevModel != nextModel || prevProvider != nextProvider) {
+		changed = m.cfg.RecordRecentModel(prevModel, prevProvider) || changed
+	}
+	if nextModel != "" && nextProvider != "" {
+		changed = m.cfg.RecordRecentModel(nextModel, nextProvider) || changed
+	}
+	if changed {
+		_ = m.cfg.SavePreferences()
+	}
+}
+
 func (m *model) openModelPicker(sessionOnly bool) {
 	items := buildModelItems(m.cfg, m.catalogs)
 	if len(items) == 0 {
 		m.append(errStyle.Render("no models configured in ~/.whipcode/config.json"))
 		return
+	}
+	if m.cfg != nil {
+		items = withRecentModels(items, m.cfg.RecentModels)
 	}
 	mp := &modelPicker{items: items, staleHints: staleCatalogs(m.cfg, m.catalogs), sessionOnly: sessionOnly}
 	for i, it := range items { // start on the active route

@@ -178,6 +178,7 @@ type Config struct {
 	Mouse                 *bool               `json:"mouse,omitempty"`           // false disables capture so native terminal selection works
 	Thinking              *bool               `json:"thinking,omitempty"`        // nil defaults to on; false hides reasoning tokens (ctrl+o)
 	CollapsePaste         *bool               `json:"collapsePaste,omitempty"`   // nil/false: pastes land verbatim; true collapses ≥3-line pastes into a [Pasted ~N lines] placeholder
+	RecentModels          []RecentModel       `json:"-"`                         // client MRU model routes persisted only in client-preferences.json
 	GoalMaxRounds         int                 `json:"goalMaxRounds,omitempty"`   // global goal-loop round cap; 0 = DefaultGoalMaxRounds; projects.json may override per folder
 	RLM                   RLMConfig           `json:"rlm,omitzero"`
 	MaxRetries            int                 `json:"maxRetries,omitempty"` // attempts per provider request on transient failures (429/5xx/network/stall) before the first delta; 0 = llm.DefaultMaxAttempts, 1 = no retries. A stream that fails after its first delta is regenerated at most llm.DefaultRegenerations times regardless.
