@@ -332,16 +332,22 @@ func (m *model) recordRecentModelSwitch(prevModel, prevProvider, nextModel, next
 	if m.cfg == nil {
 		return
 	}
-	changed := false
-	if prevModel != "" && prevProvider != "" && (prevModel != nextModel || prevProvider != nextProvider) {
-		changed = m.cfg.RecordRecentModel(prevModel, prevProvider) || changed
+	// Reloads and compaction reconfigurations re-emit session.model.updated with
+	// the unchanged route; ignore same-route events so they never rewrite MRU order.
+	if prevModel == nextModel && prevProvider == nextProvider {
+		return
 	}
+	var routes []config.RecentModel
 	if nextModel != "" && nextProvider != "" {
-		changed = m.cfg.RecordRecentModel(nextModel, nextProvider) || changed
+		routes = append(routes, config.RecentModel{Model: nextModel, Provider: nextProvider})
 	}
-	if changed {
-		_ = m.cfg.SavePreferences()
+	if prevModel != "" && prevProvider != "" {
+		routes = append(routes, config.RecentModel{Model: prevModel, Provider: prevProvider})
 	}
+	if len(routes) == 0 {
+		return
+	}
+	_ = m.cfg.SaveRecentModels(routes...)
 }
 
 func (m *model) openModelPicker(sessionOnly bool) {
@@ -351,7 +357,12 @@ func (m *model) openModelPicker(sessionOnly bool) {
 		return
 	}
 	if m.cfg != nil {
-		items = withRecentModels(items, m.cfg.RecentModels)
+		recent := m.cfg.RecentModels
+		if disk, ok := config.LoadRecentModels(); ok {
+			recent = disk
+			m.cfg.RecentModels = disk
+		}
+		items = withRecentModels(items, recent)
 	}
 	mp := &modelPicker{items: items, staleHints: staleCatalogs(m.cfg, m.catalogs), sessionOnly: sessionOnly}
 	for i, it := range items { // start on the active route

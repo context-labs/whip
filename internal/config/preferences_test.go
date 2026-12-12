@@ -141,3 +141,86 @@ func TestRecordRecentModelAndPreferencesRoundTrip(t *testing.T) {
 		t.Fatalf("expected nil for all-invalid entries, got %+v", got)
 	}
 }
+
+func TestSaveRecentModelsPreservesOtherSessionPreferencesAndMergesRecents(t *testing.T) {
+	var nilCfg *Config
+	if err := nilCfg.SaveRecentModels(RecentModel{Model: "m", Provider: "p"}); err != nil {
+		t.Fatalf("nil config SaveRecentModels: %v", err)
+	}
+
+	home := t.TempDir()
+	t.Setenv("WHIPCODE_HOME", home)
+	if _, ok := LoadRecentModels(); ok {
+		t.Fatal("expected LoadRecentModels to report absent file")
+	}
+
+	stale, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mouseOn := true
+	stale.Theme = "dark"
+	stale.Mouse = &mouseOn
+	if err := stale.SaveRecentModels(RecentModel{Model: " ", Provider: "p"}); err != nil {
+		t.Fatalf("blank route should be a no-op: %v", err)
+	}
+	if _, ok := LoadRecentModels(); ok {
+		t.Fatal("blank route should not create preferences file")
+	}
+
+	// Another client writes newer theme, mouse, and recent models.
+	other, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mouseOff := false
+	other.Theme = "light"
+	other.Mouse = &mouseOff
+	other.RecentModels = []RecentModel{{Model: "other-model", Provider: "p2"}}
+	if err := other.SavePreferences(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stale client records a model switch: must preserve other's Theme/Mouse and merge other's recents.
+	if err := stale.SaveRecentModels(
+		RecentModel{Model: "next-model", Provider: "p1"},
+		RecentModel{Model: "prev-model", Provider: "p1"},
+	); err != nil {
+		t.Fatalf("SaveRecentModels: %v", err)
+	}
+	// Repeating the same top routes is a no-op without rewriting errors.
+	if err := stale.SaveRecentModels(RecentModel{Model: "next-model", Provider: "p1"}); err != nil {
+		t.Fatalf("idempotent SaveRecentModels: %v", err)
+	}
+
+	reloaded, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Theme != "light" || reloaded.Mouse == nil || *reloaded.Mouse != false {
+		t.Fatalf("stale client overwrote newer preferences: theme=%q mouse=%v", reloaded.Theme, reloaded.Mouse)
+	}
+	want := []RecentModel{
+		{Model: "next-model", Provider: "p1"},
+		{Model: "prev-model", Provider: "p1"},
+		{Model: "other-model", Provider: "p2"},
+	}
+	if len(reloaded.RecentModels) != len(want) || reloaded.RecentModels[0] != want[0] || reloaded.RecentModels[1] != want[1] || reloaded.RecentModels[2] != want[2] {
+		t.Fatalf("merged recent models = %+v, want %+v", reloaded.RecentModels, want)
+	}
+	diskRecents, ok := LoadRecentModels()
+	if !ok || len(diskRecents) != len(want) || diskRecents[0] != want[0] {
+		t.Fatalf("LoadRecentModels() = %+v, %v", diskRecents, ok)
+	}
+
+	// Corrupt client-preferences.json returns an error rather than being overwritten.
+	if err := os.WriteFile(filepath.Join(home, ClientPreferencesFile), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := stale.SaveRecentModels(RecentModel{Model: "x", Provider: "p1"}); err == nil {
+		t.Fatal("expected error when client-preferences.json is corrupt")
+	}
+	if _, ok := LoadRecentModels(); ok {
+		t.Fatal("expected LoadRecentModels to report false on corrupt file")
+	}
+}

@@ -170,6 +170,7 @@ func TestWithRecentModelsOrdersAndDeduplicates(t *testing.T) {
 }
 
 func TestOpenModelPickerShowsRecentGroupAtTop(t *testing.T) {
+	t.Setenv("WHIPCODE_HOME", t.TempDir())
 	cfg := &config.Config{
 		Providers: map[string]config.Provider{
 			"a": {BaseURL: "https://a"},
@@ -256,5 +257,95 @@ func TestModelUpdatedRecordsRecentModelsInPreferences(t *testing.T) {
 	}
 	if len(reloaded.RecentModels) != 2 || reloaded.RecentModels[0] != (config.RecentModel{Model: "zeta", Provider: "b"}) {
 		t.Fatalf("persisted recent models = %+v", reloaded.RecentModels)
+	}
+}
+
+func TestReloadSameRouteDoesNotRewriteRecentModels(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("WHIPCODE_HOME", home)
+	other, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.RecentModels = []config.RecentModel{
+		{Model: "m1", Provider: "p1"},
+		{Model: "m2", Provider: "p2"},
+		{Model: "m3", Provider: "p3"},
+		{Model: "m4", Provider: "p4"},
+		{Model: "m5", Provider: "p5"},
+	}
+	if err := other.SavePreferences(); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		RecentModels: append([]config.RecentModel(nil), other.RecentModels...),
+	}
+	m := &model{
+		cfg:       cfg,
+		modelName: "active-elsewhere",
+		provName:  "p0",
+	}
+	// Reload / compaction reconfigure emits session.model.updated with unchanged route.
+	payload, err := json.Marshal(protocol.SessionUpdateEvent{Model: "active-elsewhere", Provider: "p0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if handled, _ := m.applyClientLifecycle("session.model.updated", payload); !handled {
+		t.Fatal("session.model.updated was not handled")
+	}
+	reloaded, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.RecentModels) != config.MaxRecentModels || reloaded.RecentModels[0] != (config.RecentModel{Model: "m1", Provider: "p1"}) || reloaded.RecentModels[4] != (config.RecentModel{Model: "m5", Provider: "p5"}) {
+		t.Fatalf("same-route reload altered recent models: %+v", reloaded.RecentModels)
+	}
+}
+
+func TestModelSwitchPreservesNewerPreferencesFromAnotherSession(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("WHIPCODE_HOME", home)
+	stale, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale.Theme = "dark"
+
+	// Another session updates theme and recent models on disk.
+	other, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.Theme = "light"
+	other.RecentModels = []config.RecentModel{{Model: "other-model", Provider: "b"}}
+	if err := other.SavePreferences(); err != nil {
+		t.Fatal(err)
+	}
+
+	m := &model{
+		cfg:       stale,
+		modelName: "alpha",
+		provName:  "a",
+	}
+	payload, err := json.Marshal(protocol.SessionUpdateEvent{Model: "zeta", Provider: "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if handled, _ := m.applyClientLifecycle("session.model.updated", payload); !handled {
+		t.Fatal("session.model.updated was not handled")
+	}
+	reloaded, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Theme != "light" {
+		t.Fatalf("newer theme from another session was overwritten: got %q", reloaded.Theme)
+	}
+	if len(reloaded.RecentModels) != 3 ||
+		reloaded.RecentModels[0] != (config.RecentModel{Model: "zeta", Provider: "b"}) ||
+		reloaded.RecentModels[1] != (config.RecentModel{Model: "alpha", Provider: "a"}) ||
+		reloaded.RecentModels[2] != (config.RecentModel{Model: "other-model", Provider: "b"}) {
+		t.Fatalf("merged recent models = %+v", reloaded.RecentModels)
 	}
 }
