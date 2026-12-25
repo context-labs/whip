@@ -674,3 +674,56 @@ func TestEncodeMessagesThinkingBudgetBelowMaxTokens(t *testing.T) {
 		}
 	}
 }
+
+func TestEncodeMessagesMergesAdjacentUserBlocks(t *testing.T) {
+	t.Parallel()
+	var call ToolCall
+	call.ID, call.Type = "toolu_ask", "function"
+	call.Function.Name, call.Function.Arguments = "rlm_exec", `{"code":"ans = user.ask(...)"}`
+	req := Request{
+		Model: "claude-opus-5-5",
+		Messages: []Message{
+			{Role: "system", Content: "sys"},
+			{Role: "user", Content: UserAskAnswerPrefix + "q1):\n1. \"DB?\": \"Postgres\""},
+			{Role: "user", Content: UserAskAnswerPrefix + "q2):\n1. \"Cache?\": \"Redis\""},
+			{Role: "user", Content: "Continue setup"},
+			{Role: "assistant", ToolCalls: []ToolCall{call}},
+			{Role: "tool", ToolCallID: "toolu_ask", Name: "rlm_exec", Content: `{"has_value":false,"value":null}`},
+			{Role: "user", Content: UserAskAnswerPrefix + "q3):\n1. \"Docker?\": declined/dismissed by user (no answer provided)"},
+		},
+	}
+	body, err := encodeMessages(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content []struct {
+				Type      string `json:"type"`
+				Text      string `json:"text"`
+				ToolUseID string `json:"tool_use_id"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Messages) != 3 {
+		t.Fatalf("expected 3 alternating messages, got %d: %s", len(decoded.Messages), body)
+	}
+	wantRoles := []string{"user", "assistant", "user"}
+	for i, want := range wantRoles {
+		if decoded.Messages[i].Role != want {
+			t.Fatalf("message %d role = %s, want %s", i, decoded.Messages[i].Role, want)
+		}
+	}
+	first := decoded.Messages[0].Content
+	if len(first) != 3 || !strings.Contains(first[0].Text, "Postgres") || !strings.Contains(first[1].Text, "Redis") || first[2].Text != "Continue setup" {
+		t.Fatalf("leading user blocks not merged in order: %+v", first)
+	}
+	last := decoded.Messages[2].Content
+	if len(last) != 2 || last[0].Type != "tool_result" || last[0].ToolUseID != "toolu_ask" || last[1].Type != "text" || !strings.Contains(last[1].Text, "declined/dismissed") {
+		t.Fatalf("tool_result must precede follow-up user text in merged block: %+v", last)
+	}
+}

@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
+	"github.com/context-labs/whip/internal/llm"
 	"github.com/context-labs/whip/internal/protocol"
 	sessionstore "github.com/context-labs/whip/internal/session"
 )
@@ -41,6 +43,11 @@ type questionRegistry struct {
 // question starves children's cells. Add a cap (dismiss on timeout) if pools
 // stay small and that shows up.
 func (s *Session) AskUser(ctx context.Context, agentID string, questions []sessionstore.QuestionSet) ([]sessionstore.QuestionResult, error) {
+	_, results, err := s.askUser(ctx, agentID, questions)
+	return results, err
+}
+
+func (s *Session) askUser(ctx context.Context, agentID string, questions []sessionstore.QuestionSet) (string, []sessionstore.QuestionResult, error) {
 	id := "question-" + randomRuntimeSuffix()
 	event := sessionstore.LifecycleEvent{AgentID: agentID, QuestionID: id, Questions: questions}
 	if len(questions) > 0 {
@@ -52,7 +59,7 @@ func (s *Session) AskUser(ctx context.Context, agentID string, questions []sessi
 	for _, open := range registry.pending {
 		if open.event.AgentID == agentID {
 			registry.mu.Unlock()
-			return nil, errors.New("a question is already open; wait for its answer before asking again")
+			return "", nil, errors.New("a question is already open; wait for its answer before asking again")
 		}
 	}
 	if registry.pending == nil {
@@ -62,13 +69,13 @@ func (s *Session) AskUser(ctx context.Context, agentID string, questions []sessi
 	if err := s.emitQuestionEvent(ctx, "question.pending", event); err != nil {
 		delete(registry.pending, id)
 		registry.mu.Unlock()
-		return nil, err
+		return "", nil, err
 	}
 	registry.mu.Unlock()
 	s.questionSpanStart(agentID, id, event.Question)
 	select {
 	case <-waiter.done:
-		return waiter.results, nil
+		return id, waiter.results, nil
 	case <-ctx.Done():
 		registry.mu.Lock()
 		_, open := registry.pending[id]
@@ -82,7 +89,7 @@ func (s *Session) AskUser(ctx context.Context, agentID string, questions []sessi
 			s.questionSpanEnd(agentID, id, ctx.Err().Error(), true)
 		}
 		registry.mu.Unlock()
-		return nil, ctx.Err()
+		return "", nil, ctx.Err()
 	}
 }
 
@@ -211,10 +218,11 @@ func (host *recursiveHost) user(ctx context.Context, operation string, arguments
 	if err != nil {
 		return nil, err
 	}
-	results, err := node.root.AskUser(ctx, node.id, questions)
+	id, results, err := node.root.askUser(ctx, node.id, questions)
 	if err != nil {
 		return nil, err
 	}
+	node.recordQuestionAnswer(id, questions, results)
 	if len(questions) == 1 && arguments["questions"] == nil {
 		answer := results[0].Answer
 		if answer == nil {
@@ -240,6 +248,36 @@ func allDismissed(results []sessionstore.QuestionResult) bool {
 		}
 	}
 	return true
+}
+
+func (node *AgentSession) recordQuestionAnswer(id string, questions []sessionstore.QuestionSet, results []sessionstore.QuestionResult) {
+	node.mu.Lock()
+	defer node.mu.Unlock()
+	node.turn.PendingAnswers = append(node.turn.PendingAnswers, llm.Message{
+		Role:    "user",
+		Content: formatQuestionAnswerRecord(id, questions, results),
+	})
+}
+
+func formatQuestionAnswerRecord(id string, questions []sessionstore.QuestionSet, results []sessionstore.QuestionResult) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s%s):\n", llm.UserAskAnswerPrefix, id)
+	for i, q := range questions {
+		fmt.Fprintf(&b, "%d. %s: ", i+1, strconv.Quote(q.Question))
+		if i >= len(results) || results[i].Dismissed || len(results[i].Answer) == 0 {
+			b.WriteString("declined/dismissed by user (no answer provided)")
+		} else {
+			quoted := make([]string, len(results[i].Answer))
+			for j, entry := range results[i].Answer {
+				quoted[j] = strconv.Quote(entry)
+			}
+			b.WriteString(strings.Join(quoted, ", "))
+		}
+		if i < len(questions)-1 {
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
 }
 
 // questionSets parses the user.ask arguments into a batch of 1 to 8

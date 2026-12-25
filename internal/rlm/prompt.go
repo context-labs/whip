@@ -2,6 +2,7 @@ package rlm
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -11,6 +12,7 @@ import (
 const (
 	maxSummaryBytes        = 8 << 10
 	maxFocusedMessageBytes = 8 << 10
+	maxUserAskHistoryBytes = 4 << 10
 )
 
 type ContextHandle struct {
@@ -49,32 +51,83 @@ func IdentityBlock(identity Identity) string {
 		identity.Name, identity.AgentID, identity.Depth, identity.ParentName, identity.ParentID, report)
 }
 
-// FocusedHistory keeps at most four recent user/assistant exchanges plus one
-// bounded compaction summary. Tool payloads and older corpus text stay behind
-// context.history() and context.search().
+// FocusedHistory keeps at most four recent regular user/assistant exchanges,
+// one bounded compaction summary, and bounded user.ask answer records that fell
+// past the recent window after that summary. Tool payloads and older corpus
+// text stay behind context.history() and context.search().
 func FocusedHistory(history []llm.Message) []llm.Message {
 	var summary *llm.Message
 	var turns []llm.Message
+	summaryTurnPos := 0
+	regularCount := 0
 	for _, message := range history {
 		if message.Role == "system" && strings.HasPrefix(message.Content, "Summary of the conversation so far:") {
 			snapshot := message
 			snapshot.Content = boundedContent(snapshot.Content, maxSummaryBytes)
 			summary = &snapshot
+			summaryTurnPos = len(turns)
 		}
 		if message.Role == "user" || (message.Role == "assistant" && len(message.ToolCalls) == 0) {
 			snapshot := message
 			snapshot.Content = boundedContent(snapshot.Content, maxFocusedMessageBytes)
 			turns = append(turns, snapshot)
+			if !llm.IsUserAskAnswer(snapshot) {
+				regularCount++
+			}
 		}
 	}
-	if len(turns) > 8 {
-		turns = turns[len(turns)-8:]
+	cutoff := 0
+	if regularCount > 8 {
+		keptRegular := 0
+		for i := len(turns) - 1; i >= 0; i-- {
+			if !llm.IsUserAskAnswer(turns[i]) {
+				keptRegular++
+				if keptRegular == 8 {
+					cutoff = i
+					break
+				}
+			}
+		}
 	}
-	result := make([]llm.Message, 0, len(turns)+1)
+	// Align the window start to a regular user message so the first non-system
+	// message sent to providers like Anthropic is always role "user" and a
+	// user.ask record never splits an exchange.
+	for cutoff < len(turns) && (turns[cutoff].Role != "user" || llm.IsUserAskAnswer(turns[cutoff])) {
+		cutoff++
+	}
+	var preservedAnswers []llm.Message
+	if summaryTurnPos < cutoff {
+		preservedAnswers = selectUserAskAnswers(turns[summaryTurnPos:cutoff], maxUserAskHistoryBytes)
+	}
+	kept := turns[cutoff:]
+	result := make([]llm.Message, 0, 1+len(preservedAnswers)+len(kept))
 	if summary != nil {
 		result = append(result, *summary)
 	}
-	return append(result, turns...)
+	result = append(result, preservedAnswers...)
+	return append(result, kept...)
+}
+
+func selectUserAskAnswers(dropped []llm.Message, limit int) []llm.Message {
+	var selected []llm.Message
+	used := 0
+	for i := len(dropped) - 1; i >= 0; i-- {
+		if !llm.IsUserAskAnswer(dropped[i]) {
+			continue
+		}
+		msg := dropped[i]
+		if len(selected) == 0 && len(msg.Content) > limit {
+			msg.Content = boundedContent(msg.Content, limit)
+			return []llm.Message{msg}
+		}
+		if used+len(msg.Content) > limit {
+			break
+		}
+		used += len(msg.Content)
+		selected = append(selected, msg)
+	}
+	slices.Reverse(selected)
+	return selected
 }
 
 func boundedContent(value string, limit int) string {

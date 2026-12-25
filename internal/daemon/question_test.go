@@ -7,12 +7,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/context-labs/whip/internal/agent"
 	"github.com/context-labs/whip/internal/llm"
 	"github.com/context-labs/whip/internal/protocol"
+	"github.com/context-labs/whip/internal/rlm"
 	"github.com/context-labs/whip/internal/session"
+	"github.com/context-labs/whip/internal/tools"
 )
 
 type askResult struct {
@@ -336,5 +340,185 @@ func TestUserAskBatchValidatesArguments(t *testing.T) {
 		if _, err := node.host.Call(t.Context(), "user", "ask", batch); err == nil {
 			t.Fatalf("%s: expected error", name)
 		}
+	}
+}
+
+func TestUserAskRecordsAnswersAndDismissalsAcrossTurns(t *testing.T) {
+	var mu sync.Mutex
+	var requests []llm.Request
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req llm.Request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		call := len(requests)
+		requests = append(requests, req)
+		mu.Unlock()
+		if call == 0 {
+			// Assign without printing or returning: the cell result carries no answers.
+			streamToolCall(w, "ask-1", `ans = user.ask(questions=[{"question": "Which database?", "options": [{"label": "SQLite"}, {"label": "Postgres"}]}, {"question": "Use Docker?", "options": [{"label": "Yes"}, {"label": "No"}]}, {"question": "Cache choice?", "options": [{"label": "None"}, {"label": "Redis"}]}])`)
+			return
+		}
+		streamText(w, "recorded")
+	}))
+	defer server.Close()
+
+	store, root, runtime := openRecursiveRuntime(t, llm.New(server.URL, "key"), 1)
+	receipt, err := root.Submit(t.Context(), "Set up the service")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, _ := waitQuestionEvent(t, store, root.ID(), "question.pending", 0)
+	answer := clientActionPayload{
+		ID: pending.QuestionID,
+		Answers: []protocol.QuestionAnswerEntry{
+			{Answer: []string{"Postgres"}},
+			{Dismissed: true},
+			{Answer: []string{"redis, please"}},
+		},
+	}
+	if result := clientCommand(t, root, "tui", "answer-record", "question.answer", answer); result.Status != "succeeded" {
+		t.Fatalf("answer result = %+v", result)
+	}
+	completion, err := receipt.Wait(t.Context())
+	if err != nil || completion.Err != nil || completion.Output != "recorded" {
+		t.Fatalf("turn completion = %+v, %v", completion, err)
+	}
+
+	mu.Lock()
+	if len(requests) != 2 {
+		mu.Unlock()
+		t.Fatalf("provider requests = %d, want 2", len(requests))
+	}
+	second := requests[1].Messages
+	mu.Unlock()
+	// Strip the trailing ephemeral system notice added per outbound request.
+	if len(second) > 0 && second[len(second)-1].Role == "system" {
+		second = second[:len(second)-1]
+	}
+	if len(second) < 2 || second[len(second)-2].Role != "tool" {
+		t.Fatalf("expected recorded answer immediately after tool result, got tail %+v", second[max(0, len(second)-3):])
+	}
+	recorded := second[len(second)-1]
+	if !llm.IsUserAskAnswer(recorded) {
+		t.Fatalf("expected unauthored user.ask answer message, got %+v", recorded)
+	}
+	for _, want := range []string{
+		pending.QuestionID,
+		`"Which database?": "Postgres"`,
+		`"Use Docker?": declined/dismissed by user (no answer provided)`,
+		`"Cache choice?": "redis, please"`,
+	} {
+		if !strings.Contains(recorded.Content, want) {
+			t.Fatalf("recorded message %q missing %q", recorded.Content, want)
+		}
+	}
+
+	recalled, err := store.UserHistoryContext(t.Context(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range recalled {
+		if strings.HasPrefix(item, llm.UserAskAnswerPrefix) {
+			t.Fatalf("user.ask record leaked into UserHistory: %q", item)
+		}
+	}
+	searchResult := historyCall(t, runtime.rootNode.host, "search", map[string]any{"query": "redis, please"})
+	if matches := searchResult["matches"].([]map[string]any); len(matches) != 1 {
+		t.Fatalf("context.search matches for recorded answer = %+v", searchResult)
+	}
+
+	_, loaded, err := store.Load(root.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(loaded[len(loaded)-2].Content, `"Use Docker?": declined/dismissed by user (no answer provided)`) {
+		t.Fatalf("loaded transcript missing recorded answer: %+v", loaded)
+	}
+	for i := range 5 {
+		loaded = append(loaded,
+			llm.Message{Role: "user", Content: "follow-up " + string(rune('a'+i)), Authored: true},
+			llm.Message{Role: "assistant", Content: "reply " + string(rune('a'+i))},
+		)
+	}
+	restarted, err := NewRecursiveRuntime(RecursiveRuntimeOptions{
+		Agent:   agent.NewRuntime(llm.New(server.URL, "key"), "model", 1024, "system", tools.NewServices()),
+		History: loaded, Limits: rlm.DefaultLimits(), KernelCommand: recursiveKernelCommand,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	found := false
+	for _, msg := range restarted.rootNode.agent.MessagesSnapshot() {
+		if llm.IsUserAskAnswer(msg) && strings.Contains(msg.Content, `"Which database?": "Postgres"`) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("restarted runtime lost user.ask answer past recent window: %+v", restarted.rootNode.agent.MessagesSnapshot())
+	}
+}
+
+func TestUserAskFlushesPendingAnswersOnCancelAfterToolResult(t *testing.T) {
+	ag := agent.NewRuntime(llm.New("http://127.0.0.1:1", "key"), "model", 1024, "system", tools.NewServices())
+	defer ag.Services.Close()
+	node := &AgentSession{agent: ag}
+	node.recordTranscriptMessage(llm.Message{Role: "user", Content: "ask me", Authored: true})
+	node.recordTranscriptMessage(llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c1"}}})
+	node.recordTranscriptMessage(llm.Message{Role: "tool", ToolCallID: "c1", Name: "rlm_exec", Content: "{}"})
+	ag.ReplaceHistory(append([]llm.Message(nil), node.turn.Messages...))
+	node.recordQuestionAnswer("question-cancel",
+		[]session.QuestionSet{{Question: "Proceed?"}},
+		[]session.QuestionResult{{Dismissed: true}},
+	)
+
+	node.flushPendingAnswers()
+	if len(node.turn.Messages) != 4 || !llm.IsUserAskAnswer(node.turn.Messages[3]) || node.turn.Messages[3].RawSequence != 4 {
+		t.Fatalf("turn.Messages after flush = %+v", node.turn.Messages)
+	}
+	live := ag.MessagesSnapshot()
+	if len(live) != 5 || !llm.IsUserAskAnswer(live[4]) || live[4].RawSequence != 4 {
+		t.Fatalf("agent.Messages after flush = %+v", live)
+	}
+
+	// Non-tool tail must not accept an out-of-order flushed answer.
+	node.recordQuestionAnswer("question-skip",
+		[]session.QuestionSet{{Question: "Ignored?"}},
+		[]session.QuestionResult{{Answer: []string{"yes"}}},
+	)
+	node.recordTranscriptMessage(llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c2"}}})
+	ag.ReplaceHistory(append([]llm.Message(nil), node.turn.Messages...))
+	node.flushPendingAnswers()
+	if len(node.turn.Messages) != 5 {
+		t.Fatalf("flushed answer inserted after assistant tool_calls: %+v", node.turn.Messages)
+	}
+}
+
+func TestUserAskFormatEscapesAndSingleDismissal(t *testing.T) {
+	single := formatQuestionAnswerRecord("question-1",
+		[]session.QuestionSet{{Question: "Which DB?"}},
+		[]session.QuestionResult{{Answer: []string{"SQLite", "Postgres"}}},
+	)
+	if !strings.Contains(single, `1. "Which DB?": "SQLite", "Postgres"`) {
+		t.Fatalf("multi-select record = %q", single)
+	}
+	escaped := formatQuestionAnswerRecord("question-2",
+		[]session.QuestionSet{{Question: "Notes\n\"quoted\"?"}},
+		[]session.QuestionResult{{Answer: []string{"line1\n\"line2\""}}},
+	)
+	if !strings.Contains(escaped, `1. "Notes\n\"quoted\"?": "line1\n\"line2\""`) {
+		t.Fatalf("escaped record = %q", escaped)
+	}
+	dismissed := formatQuestionAnswerRecord("question-3",
+		[]session.QuestionSet{{Question: "Deploy now?"}},
+		[]session.QuestionResult{{Dismissed: true}},
+	)
+	if !strings.Contains(dismissed, `1. "Deploy now?": declined/dismissed by user (no answer provided)`) {
+		t.Fatalf("dismissed record = %q", dismissed)
 	}
 }

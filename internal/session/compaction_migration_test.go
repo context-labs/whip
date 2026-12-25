@@ -185,3 +185,57 @@ UPDATE runtime_schema SET identity='whip-recursive-runtime-v20'; PRAGMA user_ver
 		t.Fatalf("legacy pin = %t, err = %v", pinned, err)
 	}
 }
+
+func TestApplyCompactionPinsOpeningTaskOverUserAskAnswer(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "sessions.db"), capability.NewWorkspaces())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	root, err := store.Create(SessionKindAgent, t.TempDir(), "model", "provider")
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := llm.ToolCall{ID: "call-1", Type: "function"}
+	call.Function.Name, call.Function.Arguments = "rlm_exec", "{}"
+	raw := []llm.Message{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "opening task", Authored: true},
+		{Role: "user", Content: llm.UserAskAnswerPrefix + "q1):\n1. \"DB?\": \"Postgres\""},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{call}},
+		{Role: "tool", ToolCallID: "call-1", Name: "rlm_exec", Content: "{}"},
+	}
+	if err := store.Save(root, 0, raw, "model", "provider"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordRawCompaction(t.Context(), root, root, 2, "summary", true); err != nil {
+		t.Fatal(err)
+	}
+	_, view, err := store.Load(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(view) != 5 || view[2].Content != "opening task" || view[3].Role != "assistant" || view[4].Role != "tool" {
+		t.Fatalf("restored pinned message = %+v", view)
+	}
+
+	// When the fold boundary lands directly on the user.ask record, applyCompaction
+	// must still restore the opening task message ahead of it.
+	root2, err := store.Create(SessionKindAgent, t.TempDir(), "model", "provider")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(root2, 0, raw, "model", "provider"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordRawCompaction(t.Context(), root2, root2, 1, "summary at ask", true); err != nil {
+		t.Fatal(err)
+	}
+	_, view, err = store.Load(root2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(view) != 6 || view[2].Content != "opening task" || !llm.IsUserAskAnswer(view[3]) {
+		t.Fatalf("restored pinned message when fold lands on user.ask = %+v", view)
+	}
+}

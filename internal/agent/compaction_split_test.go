@@ -305,3 +305,76 @@ func TestStalledTurnStillGetsOneOverflowRetry(t *testing.T) {
 		t.Fatalf("expected fail+summary+retry, got final=%q calls=%d", final, *pcall)
 	}
 }
+
+func TestCompactSplitPinsOpeningTaskOverUserAskAnswerAndPromptsPreservation(t *testing.T) {
+	var summaryPrompt string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req llm.Request
+		json.NewDecoder(r.Body).Decode(&req)
+		summaryPrompt = req.Messages[len(req.Messages)-1].Content
+		w.Write([]byte(`{"choices":[{"message":{"content":"folded with answers"}}]}`))
+	}))
+	defer srv.Close()
+
+	ag := newTestAgent(llm.New(srv.URL, "k"), "m", 100, "sys")
+	ag.ContextLimit = 16000
+	orders := "Refactor billing. Never touch auth."
+	answer := llm.UserAskAnswerPrefix + "q1):\n1. \"Which DB?\": \"Postgres\"\n2. \"Run migrations?\": declined/dismissed by user (no answer provided)"
+	ag.Messages = append(ag.Messages,
+		llm.Message{Role: "user", Content: orders, Authored: true},
+		llm.Message{Role: "user", Content: answer},
+	)
+	ag.Messages = toolPairs(ag.Messages, 12, 2000, "t")
+
+	if _, _, info, err := ag.compact(t.Context()); err != nil || !info.Pinned {
+		t.Fatalf("compact = pinned:%v err:%v", info.Pinned, err)
+	}
+	if ag.Messages[2].Role != "user" || ag.Messages[2].Content != orders {
+		t.Fatalf("expected opening task to stay pinned, got %+v", ag.Messages[2])
+	}
+	if !strings.Contains(summaryPrompt, "user.ask answers and declined/dismissed questions") {
+		t.Fatalf("summary prompt missing user.ask preservation guidance: %q", summaryPrompt)
+	}
+	if !strings.Contains(summaryPrompt, `"Which DB?": "Postgres"`) || !strings.Contains(summaryPrompt, "declined/dismissed by user") {
+		t.Fatalf("summary prompt missing user.ask answers: %q", summaryPrompt)
+	}
+	assertNoOrphans(t, ag.Messages)
+}
+
+func TestCompactSplitIgnoresUserAskAnswerBeforeSmallTail(t *testing.T) {
+	var summaryPrompt string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req llm.Request
+		json.NewDecoder(r.Body).Decode(&req)
+		summaryPrompt = req.Messages[len(req.Messages)-1].Content
+		w.Write([]byte(`{"choices":[{"message":{"content":"folded earlier pairs"}}]}`))
+	}))
+	defer srv.Close()
+
+	ag := newTestAgent(llm.New(srv.URL, "k"), "m", 100, "sys")
+	ag.ContextLimit = 16000 // usable 8000 -> tail budget 2000
+	orders := "Refactor billing. Never touch auth."
+	answer := llm.UserAskAnswerPrefix + "q1):\n1. \"Which DB?\": \"Postgres\""
+	ag.Messages = append(ag.Messages, llm.Message{Role: "user", Content: orders, Authored: true})
+	// Heavy work before user.ask pushes the full turn well past the tail budget,
+	// and the newest pair before user.ask also exceeds the budget so the fold
+	// lands between user.ask and the small follow-up tail.
+	ag.Messages = toolPairs(ag.Messages, 4, 10000, "pre")
+	ag.Messages = append(ag.Messages, llm.Message{Role: "user", Content: answer})
+	// Light follow-up work after user.ask stays below the 2000-token tail budget.
+	ag.Messages = toolPairs(ag.Messages, 2, 400, "post")
+
+	if _, split := compactTailStart(ag.Messages, ag.compactTailBudget()); !split {
+		t.Fatal("expected split=true when only user.ask sits between heavy prefix and light tail")
+	}
+	if _, _, info, err := ag.compact(t.Context()); err != nil || !info.Pinned {
+		t.Fatalf("compact = pinned:%v err:%v", info.Pinned, err)
+	}
+	if ag.Messages[2].Role != "user" || ag.Messages[2].Content != orders {
+		t.Fatalf("expected opening task pinned at index 2, got %+v", ag.Messages[2])
+	}
+	if !strings.Contains(summaryPrompt, `"Which DB?": "Postgres"`) {
+		t.Fatalf("summary prompt missing user.ask answer: %q", summaryPrompt)
+	}
+	assertNoOrphans(t, ag.Messages)
+}
