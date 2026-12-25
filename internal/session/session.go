@@ -328,9 +328,9 @@ func applyCompaction(ctx context.Context, db *sql.DB, sessionID, agentID string,
 	}
 	// Only restore a pin recorded by the live fold. A non-user tail can also
 	// come from an unpinned clamp or a legacy compaction.
-	if pinned && fold < len(msgs) && msgs[fold].Role != "user" {
+	if pinned && fold < len(msgs) && (msgs[fold].Role != "user" || llm.IsUserAskAnswer(msgs[fold])) {
 		for i := fold - 1; i >= start; i-- {
-			if msgs[i].Role == "user" {
+			if msgs[i].Role == "user" && !llm.IsUserAskAnswer(msgs[i]) {
 				out = append(out, msgs[i])
 				break
 			}

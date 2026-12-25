@@ -156,6 +156,7 @@ type turnJournal struct {
 	DeliveredInbox    []int64
 	DeliveredMessages []sessionstore.MailboxReceipt
 	ClaimedInbox      []int64
+	PendingAnswers    []llm.Message
 	seenMessages      map[sessionstore.MailboxReceipt]bool
 	observedMessages  map[string]int64
 }

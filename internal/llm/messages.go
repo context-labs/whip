@@ -109,6 +109,15 @@ func encodeMessages(req Request) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
+			// Keep tool_result blocks ahead of follow-up user text (such as
+			// user.ask records or preserved history) and enforce strict
+			// user/assistant alternation required by Anthropic Messages.
+			if n := len(blocks); n > 0 {
+				if prev, ok := blocks[n-1].(map[string]any); ok && prev["role"] == "user" {
+					prev["content"] = append(prev["content"].([]any), content...)
+					break
+				}
+			}
 			blocks = append(blocks, map[string]any{"role": "user", "content": content})
 		case "assistant":
 			content := []any{}

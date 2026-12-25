@@ -216,6 +216,7 @@ func (session *AgentSession) RunTurn(ctx context.Context, input string, parts []
 	} else {
 		output, err = session.agent.Turn(ctx, input, events)
 	}
+	session.flushPendingAnswers()
 	return output, err
 }
 
@@ -305,12 +306,43 @@ func (session *AgentSession) mailboxDigest(ctx context.Context) (string, []sessi
 	return text, receipts, nil
 }
 
-// pullSteers is the shared loop-boundary hook. It injects queued human steer
-// rows and ready steer-class mail as user messages and records them in the
-// turn journal so the commit consumes exactly what the model saw.
+func (session *AgentSession) drainPendingAnswers() []llm.Message {
+	session.mu.Lock()
+	answers := session.turn.PendingAnswers
+	session.turn.PendingAnswers = nil
+	session.mu.Unlock()
+	return answers
+}
+
+// flushPendingAnswers appends answered user.ask records left behind if the
+// turn ended right after the tool result was recorded (for example, cancelled
+// before the loop boundary fired).
+func (session *AgentSession) flushPendingAnswers() {
+	answers := session.drainPendingAnswers()
+	if len(answers) == 0 {
+		return
+	}
+	snapshot := session.agent.MessagesSnapshot()
+	session.mu.Lock()
+	canAppend := len(session.turn.Messages) > 0 && session.turn.Messages[len(session.turn.Messages)-1].Role == "tool" &&
+		len(snapshot) > 1 && snapshot[len(snapshot)-1].Role == "tool"
+	session.mu.Unlock()
+	if !canAppend {
+		return
+	}
+	for i := range answers {
+		answers[i].RawSequence = session.recordTranscriptMessage(answers[i])
+	}
+	session.agent.ReplaceHistory(append(snapshot[1:], answers...))
+}
+
+// pullSteers is the shared loop-boundary hook. It injects recorded user.ask
+// answers, queued human steer rows, and ready steer-class mail as user
+// messages and records them in the turn journal so the commit consumes exactly
+// what the model saw.
 func (session *AgentSession) pullSteers(ctx context.Context, turnID string) ([]llm.Message, error) {
 	if session.root == nil || session.id == "" || turnID == "" {
-		return nil, nil
+		return session.drainPendingAnswers(), nil
 	}
 	digest, err := session.root.ReadMailboxDigest(ctx, session.id)
 	if err != nil {
@@ -358,6 +390,9 @@ func (session *AgentSession) pullSteers(ctx context.Context, turnID string) ([]l
 		if message.Delivery == sessionstore.MessageDeliverySteer && session.recordDelivered(sessionstore.MailboxReceipt{ID: message.ID, Revision: message.Revision}) {
 			out = append(out, llm.Message{Role: "user", Content: renderMailboxLine(message, digest)})
 		}
+	}
+	if answers := session.drainPendingAnswers(); len(answers) > 0 {
+		return append(answers, out...), nil
 	}
 	return out, nil
 }
