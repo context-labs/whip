@@ -547,5 +547,5 @@ price. Mechanics: [agent-loop.md](agent-loop.md#context-focusing).
 
 ## Read next
 
-- [features.md](features.md#models--providers) — linked to code and tests
+- [features.md](features.md#provider-loop-and-models) — linked to code and tests
 - README §Config — the full `~/.whip/config.json` reference

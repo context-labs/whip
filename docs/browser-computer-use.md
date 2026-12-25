@@ -134,7 +134,7 @@ Both tools act on the user's behalf with the user's sessions:
 
 ## Read next
 
-- [features.md](features.md#browser-automation) — linked to code and tests
+- [features.md](features.md#experimental-desktop-browser-tabs) — linked to code and tests
 - [learnings/browser-use-integration.md](learnings/browser-use-integration.md) —
   the integration notes behind the design
 - README §Browser — the user-facing setup walkthrough
